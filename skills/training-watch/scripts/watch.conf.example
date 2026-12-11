@@ -1,9 +1,9 @@
-# watch.conf.example -- train_watch.sh 的配置模板
+# watch.conf.example -- train_watch.py 的配置模板
 #
 # 规则：
-#   * 一行一个 key=value，不支持 shell 语法（不会被 source，安全）
+#   * 一行一个 key=value，不支持 shell 语法（不会被求值，安全）
 #   * # 之后是注释，所以值里不要出现 #
-#   * 相对路径按本配置文件所在目录解析
+#   * 相对路径按本配置文件所在目录解析（pidfile / log / log_glob / state_dir 等），支持 ~
 #   * 只填你需要的，其余走默认值
 #
 # 最小可用：
@@ -16,9 +16,9 @@
 # 运行名，只用于告警标题和记录
 name=dimp-t9
 
-# ---- 三样"探针"文件（由 run_train.sh 自动产生） ----
-pidfile=run/train.pid              # run_train.sh 写的 wrapper pid
-child_pidfile=run/train.pid.child   # run_train.sh 写的真实训练 pid
+# ---- 三样"探针"文件（由 run_train.py 自动产生） ----
+pidfile=run/train.pid              # run_train.py 写的 wrapper pid
+child_pidfile=run/train.pid.child   # run_train.py 写的真实训练 pid
 exit_code_file=run/train.exit       # 退出码；没这个就只能报 PROCESS_GONE 不能归因
 
 # ---- 日志 ----
@@ -29,21 +29,23 @@ log=run/train.log
 # ---- 判据阈值 ----
 interval=30          # 采样间隔（秒），决定发现延迟
 stall_sec=900        # 日志超过这么久不动 => LOG_STALL。必须大于 Python 缓冲刷盘间隔！
-heartbeat_sec=300    # 心跳推送间隔；0 表示不发
+heartbeat_sec=300    # 心跳推送间隔；0 表示不发（启动后第一次采样即发一次心跳，可当作推送链路自检）
 no_progress=0        # >0：连续 N 次采样 GPU 0% 且日志不动 => NO_PROGRESS
-# no_progress_sec=1800
+# no_progress_sec=1800 # >0：无进展持续 N 秒即告警；优先于 no_progress
 fault_cooldown=1800  # --keep-running 时同一故障的去重窗口
 
 # ---- 推送 ----
 topic=                       # 空 = 只打印不推送（本地调试用这个）
-ntfy_url=https://ntfy.sh     # 自托管：换成自己的地址
+ntfy_url=https://ntfy.sh     # 自托管：换成自己的实例根地址（不要带 /topic）
+# state_dir=~/.train-watch   # 告警与状态落盘目录；默认 ~/.train-watch，TRAIN_WATCH_STATE 可覆盖
 
 # ---- 平台适配 ----
 gpu=auto             # auto（有 nvidia-smi 才采样）| on | off（CPU / MPS / TPU / AMD）
 pgid_check=auto      # auto | on | off；on 时用进程组兜底判活
-state_dir=/home/vr/.train-watch
 
 # ---- 判据正则（按项目实际日志改！） ----
+# 语法是 Python re，大小写不敏感；多个候选之间写单个 |（不要写 \|，那是字面竖线）。
+# 置空 = 关闭该判据（例如 pattern_nan= 表示不判 NaN）。
 # 先跑：tail -300 你的日志 | grep -iE "nan|inf|oom|error" 看真实文案
 # pattern_oom=CUDA out of memory|OutOfMemoryError|OOM when allocating|RESOURCE_EXHAUSTED
 # pattern_nan=(loss|metric|acc|ppl)[=: ]+.*(nan|inf)

@@ -9,14 +9,14 @@
 **① 远端 watchdog 还在跑吗**
 
 ```bash
-pgrep -af train_watch.sh
+pgrep -af train_watch.py
 tail -20 <state_dir>/status.jsonl      # 有没有持续采样
 cat <state_dir>/alert.json 2>/dev/null  # 有它就是判定成功、推送可能失败
 ```
 
 **② topic 两边一致吗**
 
-配置里的 `topic=` 和本机 `watch_wake.sh --topic` 必须逐字符相同。常见错误：远端用了 `run/watch.conf` 的新 topic，本机还挂着旧的。
+配置里的 `topic=` 和本机 `watch_wake.py --topic` 必须逐字符相同。常见错误：远端用了 `run/watch.conf` 的新 topic，本机还挂着旧的。
 
 **③ 推送真的发出去了吗**
 
@@ -26,6 +26,8 @@ curl -s "https://ntfy.sh/<topic>/json?poll=1&since=1h" | tail -3
 
 - 有消息 → 问题在本机叫醒器（第 ④ 步）。
 - 没消息 → 远端网络或 ntfy 不可达：远端 `curl -s -o /dev/null -w "%{http_code}" https://ntfy.sh` 应为 200。
+- 消息正文显示 `You received a file: fault_*.txt` → 正文超过 ntfy 的 4 KB 上限被转成了附件。
+  附件 URL 会被叫醒器写进证据文件的 `attach:` 行；Python 版看门狗已把正文压到上限内，不会再这样。
 
 **④ 叫醒器还活着吗**
 
@@ -73,6 +75,7 @@ wrapper 死了、子进程被接管；或 pidfile 被别的 run 覆盖。检查 
 - `heartbeat_sec=0` 关掉心跳。
 - `fault_cooldown` 在 `--keep-running` 模式下给同一故障去重。
 - 只关心"彻底死了"的话，把 `pattern_*` 置空（`pattern_nan=`），只留进程判活。
+  置空 = 关闭该判据（Python 版行为；旧 bash 版会把空正则当"匹配一切"，反而一直误报）。
 
 ## 症状 6：换机器后不工作
 
@@ -80,12 +83,13 @@ wrapper 死了、子进程被接管；或 pidfile 被别的 run 覆盖。检查 
 
 1. 本机能不能 ssh（决定主路 vs 变体 A）
 2. 两边能不能出公网（不能就换自托管地址或内网 webhook）
-3. 远端有没有 `nvidia-smi`、`curl`、`date -d`（macOS 的 `date` 语法不同，`stat -c` 也不存在——本脚本假定 GNU coreutils）
+3. 远端有没有 `python3`（≥3.8）和 `nvidia-smi`（无 GPU 就 `gpu=off`）。Python 版不再依赖
+   `jq` / `curl` / GNU coreutils，所以 macOS 与精简镜像不需要额外装包
 
 ## 清理
 
 ```bash
-pkill -f train_watch.sh                     # 远端看门狗
+pkill -f train_watch.py                     # 远端看门狗
 rm -rf <state_dir> <run 目录>                # 远端证据与运行目录
 job_kill <wake_job_id>                      # 本机叫醒器
 rm -f <告警目录>/.since_<topic>              # 位点

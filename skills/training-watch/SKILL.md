@@ -12,8 +12,8 @@ description: "Supervise any model's remote SSH training with a config-driven wat
 
 | 探针 | 回答的问题 | 谁写 |
 |---|---|---|
-| `pidfile` + `<pidfile>.child` | 还活着吗 | `run_train.sh` |
-| `exit_code_file` | 怎么死的（137=OOM killer、139=段错误、1=异常） | `run_train.sh` |
+| `pidfile` + `<pidfile>.child` | 还活着吗 | `run_train.py` |
+| `exit_code_file` | 怎么死的（137=OOM killer、139=段错误、1=异常） | `run_train.py` |
 | `log` / `log_glob` | 在动吗、报了什么错 | 你的训练脚本 |
 
 **用**：远端长训练，要求「出问题叫我 / 别静默死 / 日志带回来」。
@@ -25,12 +25,15 @@ description: "Supervise any model's remote SSH training with a config-driven wat
 
 | 文件 | 跑在哪 | 作用 |
 |---|---|---|
-| `train_watch.sh` | 远端 | 采样判故障、推送、落盘 alert |
-| `run_train.sh` | 远端 | 包一层启动训练，写 pid / child pid / 退出码 |
-| `watch_wake.sh` | 本机 | 轮询 topic，命中故障即退出（唤醒信号） |
+| `train_watch.py` | 远端 | 采样判故障、推送、落盘 alert |
+| `run_train.py` | 远端 | 包一层启动训练，写 pid / child pid / 退出码 |
+| `watch_wake.py` | 本机 | 轮询 topic，命中故障即退出（唤醒信号） |
 | `watch.conf.example` | 远端 | 配置模板 |
 
+三个入口都是纯 Python、只用标准库（≥3.8），远端只要有 `python3` 即可，不需要 `jq` / `curl` / GNU coreutils。
 用 `ssh_upload` 传远端，`chmod +x`。**不要用 heredoc 拼长脚本**，引号会坏。
+
+改动脚本后本地验：`python3 -m unittest discover -s tests -v`（离线，61 例）。
 
 ### 换一个宿主时（Claude Code / Cursor / 其它）
 
@@ -56,9 +59,9 @@ description: "Supervise any model's remote SSH training with a config-driven wat
 ## 步骤 0：前置检查
 
 ```bash
-command -v curl jq                                              # 本机
-curl -s -m 8 -o /dev/null -w "%{http_code}\n" https://ntfy.sh   # 本机 + 远端各一次，期望 200
-command -v curl tar nvidia-smi                                  # 远端；无 GPU 则配置 gpu=off
+python3 -V                                                      # 本机 + 远端，都要 >= 3.8
+curl -s -m 8 -o /dev/null -w "%{http_code}\n" https://ntfy.sh   # 本机 + 远端各一次，期望 200（可选自检）
+command -v nvidia-smi                                           # 远端；无 GPU 则配置 gpu=off
 ssh -o BatchMode=yes <host> true && echo "ssh OK -> 变体 A"
 ```
 
@@ -90,28 +93,31 @@ topic=<你的 topic>
 # pattern_oom / pattern_nan / pattern_traceback / extra_pattern 按实际日志改
 ```
 
-先验：`train_watch.sh --config run/watch.conf --once --dry-run`（不推送，只采样一次并打印）。
+先验：`python3 train_watch.py --config run/watch.conf --once --dry-run`（不推送，只采样一次并打印）。
 
 ## 步骤 3：启动
 
 ```bash
-# 远端 tmux：训练（必须经 run_train.sh，否则没有退出码归因）
-nohup bash run_train.sh --pidfile run/train.pid --log run/train.log \
-  --exit-code-file run/train.exit -- .venv/bin/python train.py > /dev/null 2>&1 &
+# 远端 tmux：训练（必须经 run_train.py，否则没有退出码归因）
+nohup python3 run_train.py --pidfile run/train.pid --log run/train.log \
+  --exit-code-file run/train.exit -- .venv/bin/python -u train.py > /dev/null 2>&1 &
 
 # 远端：看门狗（独立于训练）
-nohup bash train_watch.sh --config run/watch.conf > run/watch.log 2>&1 &
+nohup python3 train_watch.py --config run/watch.conf > run/watch.log 2>&1 &
 
 # 本机：叫醒器（必须 run_in_background，退出码才有接收方）
-watch_wake.sh --topic "$TOPIC" --interval 10 --timeout 86400
+python3 watch_wake.py --topic "$TOPIC" --interval 10 --timeout 86400
 ```
 
 ## 步骤 4：验收（先演练再上真训练）
 
 ```bash
-bash run_train.sh --pidfile /tmp/t/train.pid --log /tmp/t/train.log \
+python3 run_train.py --pidfile /tmp/t/train.pid --log /tmp/t/train.log \
   --exit-code-file /tmp/t/train.exit -- \
-  bash -c 'for i in 1 2 3; do echo "ep $i loss=0.5"; sleep 2; done; exit 3' &
+  python3 -c 'import sys,time
+for i in range(3):
+    print(f"ep {i} loss=0.5"); time.sleep(2)
+sys.exit(3)' &
 # interval=2 跑一遍 watch，期望：FAULT PROCESS_GONE — exit=3 -> EXIT_3
 ```
 
@@ -147,12 +153,15 @@ bash run_train.sh --pidfile /tmp/t/train.pid --log /tmp/t/train.log \
 
 先看真实日志再定正则：`tail -300 run/train.log | grep -iE "nan|inf|oom|error" | head`
 
+正则走 Python `re`（大小写不敏感）。配置里多个候选写单个 `|`；**置空 = 关闭该判据**
+（旧 bash 版把空正则当"匹配一切"，反而每次采样都误报）。
+
 ## 边界（必须告诉用户）
 
 - **harness 死了就没人醒**：会话进程不在，轮询脚本也不在，兜底靠手机 ntfy。
 - **ntfy.sh 公网明文**：topic 即密码。
 - **不自动 resume**：只上报不重拉（「自动重拉」与「静默烧卡」只差一个 bug）。
-- 不经 `run_train.sh` 起训练，就只剩 `PROCESS_GONE`，无法区分 OOM / 异常 / 段错误。
+- 不经 `run_train.py` 起训练，就只剩 `PROCESS_GONE`，无法区分 OOM / 异常 / 段错误。
 
 ## 变体 A（本机 ssh 可用）
 
@@ -160,4 +169,4 @@ bash run_train.sh --pidfile /tmp/t/train.pid --log /tmp/t/train.log \
 
 ## 清理
 
-`pkill -f train_watch.sh`、`rm -rf <远端目录>`、`job_kill <wake_job_id>`。
+`pkill -f train_watch.py`、`rm -rf <远端目录>`、`job_kill <wake_job_id>`。

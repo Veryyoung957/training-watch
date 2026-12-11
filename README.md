@@ -4,6 +4,9 @@ English | [中文](README.zh-CN.md)
 
 A model- and framework-agnostic watchdog for **remote training runs**. It samples the training process, the log and the GPU on the remote host, pushes an alert with the log tail when something dies, stalls, OOMs or goes NaN — and, the part that actually matters, **wakes your AI agent session** so it can diagnose and respond, instead of firing a notification nobody reads.
 
+The scripts are pure Python (standard library only): the remote host needs a `python3`, nothing else —
+no `jq`, no `curl`, no GNU coreutils.
+
 ```
 remote watchdog ──[FAULT + log tail]──▶ ntfy ──▶ local waker ──▶ job exits ──▶ agent wakes up
 ```
@@ -23,8 +26,8 @@ There are exactly three contracts with your training code. Any framework that wr
 
 | Probe | Question it answers | Written by |
 |---|---|---|
-| `pidfile` + `<pidfile>.child` | Is it still alive? | `run_train.sh` |
-| `exit_code_file` | How did it die? (137 = OOM killer, 139 = segfault, 1 = exception) | `run_train.sh` |
+| `pidfile` + `<pidfile>.child` | Is it still alive? | `run_train.py` |
+| `exit_code_file` | How did it die? (137 = OOM killer, 139 = segfault, 1 = exception) | `run_train.py` |
 | `log` / `log_glob` | Is it moving, and what did it say? | your training script |
 
 Why the exit code is not optional: **a process killed by the kernel OOM killer may leave no trace in the log at all.** Only the exit status distinguishes "the system killed it" from "it crashed on its own".
@@ -42,10 +45,10 @@ TOPIC="train-$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 # 2. Copy to the remote host
 scp -r skills/training-watch user@host:~/
 
-# 3. Remote: launch training through run_train.sh
+# 3. Remote: launch training through run_train.py
 #    (it records pid, child pid and the exit code)
 cd ~/training-watch
-nohup bash scripts/run_train.sh \
+nohup python3 scripts/run_train.py \
   --pidfile ~/run/train.pid \
   --log     ~/run/train.log \
   --exit-code-file ~/run/train.exit \
@@ -63,23 +66,26 @@ stall_sec=900
 gpu=auto
 topic=$TOPIC
 EOF
-nohup bash scripts/train_watch.sh --config ~/run/watch.conf > ~/run/watch.log 2>&1 &
+nohup python3 scripts/train_watch.py --config ~/run/watch.conf > ~/run/watch.log 2>&1 &
 
 # 5. Local: start the waker in the background
 #    (it must be a background job — otherwise nothing receives the exit code)
-scripts/watch_wake.sh --topic "$TOPIC" --interval 10 --timeout 86400
+python3 scripts/watch_wake.py --topic "$TOPIC" --interval 10 --timeout 86400
 ```
 
 Install [ntfy](https://ntfy.sh) on your phone and subscribe to the same topic to get the alert on mobile too.
 
 ## Smoke test first
 
-Do not make a real training run your first test. Fire an 18-second fake run that crashes on purpose:
+Do not make a real training run your first test. Fire a 6-second fake run that crashes on purpose:
 
 ```bash
-bash scripts/run_train.sh --pidfile /tmp/t/run/train.pid --log /tmp/t/run/train.log \
+python3 scripts/run_train.py --pidfile /tmp/t/run/train.pid --log /tmp/t/run/train.log \
   --exit-code-file /tmp/t/run/train.exit -- \
-  bash -c 'for i in 1 2 3; do echo "ep $i loss=0.5"; sleep 2; done; exit 3' &
+  python3 -c 'import sys,time
+for i in range(3):
+    print(f"ep {i} loss=0.5"); time.sleep(2)
+sys.exit(3)' &
 
 # run the watchdog once with interval=2, expect:
 #   [watch] FAULT PROCESS_GONE — pid=6 exit=3 -> EXIT_3
@@ -102,10 +108,12 @@ Success looks like: the agent session starts a turn **with no user input at all*
 | `gpu` | `auto` | `auto`/`on`/`off`; set `off` on CPU, MPS or TPU |
 | `pgid_check` | `auto` | Process-group liveness as a fallback |
 | `no_progress` | 0 | >0: alert after N consecutive samples with GPU at 0% and a static log |
+| `no_progress_sec` | 0 | >0: alert after N seconds of no progress; takes precedence over `no_progress` |
 | `fault_cooldown` | 1800 | De-duplication window for the same fault under `--keep-running` |
 | `topic` | empty | Empty = print only, no push (local debugging) |
-| `ntfy_url` | `https://ntfy.sh` | Point at a self-hosted instance if needed |
-| `pattern_oom` / `pattern_nan` / `pattern_traceback` / `extra_pattern` | see template | Detection regexes — **tune them against your real log** |
+| `state_dir` | `~/.train-watch` | Where alerts/status land (`TRAIN_WATCH_STATE` overrides) |
+| `ntfy_url` | `https://ntfy.sh` | Point at a self-hosted instance if needed (instance root) |
+| `pattern_oom` / `pattern_nan` / `pattern_traceback` / `extra_pattern` | see template | Detection regexes — **tune them against your real log**; empty disables that check |
 
 ## Fault codes
 
@@ -129,6 +137,9 @@ Success looks like: the agent session starts a turn **with no user input at all*
 | CPU / MPS / TPU | `gpu=off`; `NO_PROGRESS` is unavailable |
 | Metrics only in tensorboard / wandb | The `NAN` check cannot see them — print a line every N steps |
 
+Regexes use Python `re` syntax; separate alternatives with a single `|`. The `\|` above is only
+Markdown table escaping — **in the config file write `|`**, since `re` treats `\|` as a literal pipe.
+
 ## Install as an AI skill (DeepSeek Harness)
 
 This repository is itself a skill: `SKILL.md` is the entry point, `references/` loads on demand, `scripts/` is deployable code.
@@ -151,6 +162,31 @@ cp -r /tmp/tw/skills/training-watch ~/.dsh/skills/
 
 Then say "watch this training run for me" / "ping me if it dies" and the skill takes over.
 
+## Development and tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+61 offline cases: config parsing, fault priority, `run_train.py` exit-code attribution
+(including `SIGKILL -> 137`), one-shot sampling, and push/poll protocol against a local fake ntfy
+server. No GPU and no network required.
+
+## Why Python
+
+The scripts used to be bash. What the rewrite actually buys:
+
+- **Fewer dependencies**: the remote host needed `bash`, `curl` and GNU coreutils (`date -d`,
+  `stat -c`); the local side needed `jq` and `curl`. Now both sides need only `python3 >= 3.8`,
+  and macOS no longer needs gdate/gstat.
+- **Cheaper log tailing**: the tail is read backwards in blocks, so a 100 MB log is never loaded
+  whole, and each sample no longer spawns four `grep` subprocesses.
+- **More reliable pushes**: ntfy caps a message at 4 KB. Over that, the old body was replaced by
+  `You received a file: attachment.txt`, which dropped the log tail from the evidence. The message is
+  now truncated to fit with a "see attachment" marker, and the full text still rides along as an attachment.
+- **No shell footguns**: `alert.json` is produced by `json.dumps`, so a log line containing quotes or
+  backslashes can no longer corrupt it.
+
 ## Design notes
 
 - **Why the remote pushes and the local side polls**: on many machines the local `ssh` client is unusable (broken system config, no keys, firewall), while the local API is authenticated. See [`references/design.md`](skills/training-watch/references/design.md).
@@ -163,11 +199,13 @@ Alerts not arriving, false positives, multi-rank runs, a new machine that does n
 
 ## Requirements and limits
 
-- Remote: `bash`, `curl`, GNU coreutils (`date -d`, `stat -c`; on macOS install gdate/gstat or use Linux)
-- Local: `bash`, `curl`, `jq`
+- Remote: `python3 >= 3.8` (standard library only)
+- Local: `python3 >= 3.8` (standard library only)
 - Both sides need to reach `ntfy.sh` (or your self-hosted instance)
 - **If the harness process dies, nobody wakes up** — the polling script goes with it; only the phone alert remains
 - `ntfy.sh` is a public, unencrypted relay and the topic name is the password; use a self-hosted instance for sensitive logs
+
+Behavior changes from the bash version are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
