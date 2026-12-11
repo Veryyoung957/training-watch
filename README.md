@@ -168,7 +168,7 @@ Then say "watch this training run for me" / "ping me if it dies" and the skill t
 python3 -m unittest discover -s tests -v
 ```
 
-61 offline cases: config parsing, fault priority, `run_train.py` exit-code attribution
+63 offline cases: config parsing, fault priority, `run_train.py` exit-code attribution
 (including `SIGKILL -> 137`), one-shot sampling, and push/poll protocol against a local fake ntfy
 server. No GPU and no network required.
 
@@ -181,9 +181,7 @@ The scripts used to be bash. What the rewrite actually buys:
   and macOS no longer needs gdate/gstat.
 - **Cheaper log tailing**: the tail is read backwards in blocks, so a 100 MB log is never loaded
   whole, and each sample no longer spawns four `grep` subprocesses.
-- **More reliable pushes**: ntfy caps a message at 4 KB. Over that, the old body was replaced by
-  `You received a file: attachment.txt`, which dropped the log tail from the evidence. The message is
-  now truncated to fit with a "see attachment" marker, and the full text still rides along as an attachment.
+- **Reliable long-tail alerts**: ntfy can turn a large message into a separate attachment event, which can race with the waker's immediate exit. Faults are now sent as one high-priority attachment event; the waker downloads the same-origin attachment and includes its contents in the saved alert. Downloads are capped at 16 MiB, with the URL retained if fetching fails.
 - **No shell footguns**: `alert.json` is produced by `json.dumps`, so a log line containing quotes or
   backslashes can no longer corrupt it.
 

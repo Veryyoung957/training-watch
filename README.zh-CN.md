@@ -165,7 +165,7 @@ cp -r /tmp/tw/skills/training-watch ~/.dsh/skills/
 python3 -m unittest discover -s tests -v
 ```
 
-61 个用例，纯离线：配置解析、判据优先级、`run_train.py` 的退出码归因（含 `SIGKILL -> 137`）、
+63 个用例，纯离线：配置解析、判据优先级、`run_train.py` 的退出码归因（含 `SIGKILL -> 137`）、
 一次性采样、以及用本地假 ntfy 服务验证推送/轮询协议。不需要 GPU，不联网。
 
 ## 为什么是 Python
@@ -176,9 +176,7 @@ python3 -m unittest discover -s tests -v
   和 `curl`。现在两端都只要 `python3`（≥3.8），macOS 也不用装 gdate/gstat。
 - **日志尾部读得更省**：按块从文件尾反向读，不把几十 MB 的日志整个读进内存，也不再每个采样点起 4 次
   `grep` 子进程。
-- **推送更可靠**：ntfy 单条消息上限 4 KB。超限时旧版正文会被服务端换成
-  `You received a file: attachment.txt`，日志尾部就从证据里消失了；现在正文按上限截断并标注"见附件"，
-  完整内容仍随附件上传。
+- **长日志告警完整到达**：ntfy 可能把大正文转成另一条附件消息，而叫醒器收到故障就退出，两条消息会竞争。现在故障本身就是一条高优先级附件消息；叫醒器下载同源附件并把内容写入告警证据。下载上限 16 MiB，下载失败时仍保留附件 URL。
 - **不再有 shell 的隐式坑**：`alert.json` 由 `json.dumps` 生成，再也不会因为日志里带引号/反斜杠而写出坏 JSON。
 
 ## 设计取舍

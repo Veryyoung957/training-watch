@@ -26,8 +26,7 @@ curl -s "https://ntfy.sh/<topic>/json?poll=1&since=1h" | tail -3
 
 - 有消息 → 问题在本机叫醒器（第 ④ 步）。
 - 没消息 → 远端网络或 ntfy 不可达：远端 `curl -s -o /dev/null -w "%{http_code}" https://ntfy.sh` 应为 200。
-- 消息正文显示 `You received a file: fault_*.txt` → 正文超过 ntfy 的 4 KB 上限被转成了附件。
-  附件 URL 会被叫醒器写进证据文件的 `attach:` 行；Python 版看门狗已把正文压到上限内，不会再这样。
+- 故障告警是附件消息，叫醒器会下载同源附件并把正文并入证据文件；下载失败时检查证据中的 `attach:` URL 与本机到 ntfy 的连通性。非同源附件不会自动下载，避免把任意消息 URL 当作代理请求。
 
 **④ 叫醒器还活着吗**
 

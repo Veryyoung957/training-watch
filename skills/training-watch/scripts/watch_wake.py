@@ -22,11 +22,32 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 EXIT_FAULT = 0
 EXIT_USAGE = 1
 EXIT_NOTHING = 2
+MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
+
+
+def _origin(url: str):
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    default_port = 443 if scheme == "https" else 80
+    return scheme, (parts.hostname or "").lower(), parts.port or default_port
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_origin = _origin(base_url)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != self.base_origin:
+            raise urllib.error.HTTPError(
+                newurl, code, "cross-origin attachment redirect refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def usage_text() -> str:
@@ -120,6 +141,25 @@ def poll(ntfy_url: str, topic: str, since: str):
     return messages, ""
 
 
+def download_attachment(url: str, ntfy_url: str) -> str:
+    """下载同源 ntfy 附件，避免把任意消息中的 URL 当作代理请求。"""
+    target = urllib.parse.urlsplit(url)
+
+    if target.scheme not in ("http", "https") or _origin(url) != _origin(ntfy_url):
+        raise ValueError("附件 URL 与 ntfy 服务不同源，未自动下载")
+
+    request = urllib.request.Request(url, method="GET")
+    opener = urllib.request.build_opener(SameOriginRedirectHandler(ntfy_url))
+    with opener.open(request, timeout=30) as response:
+        length = response.headers.get("Content-Length")
+        if length and int(length) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(f"附件超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB 下载上限")
+        raw = response.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(raw) > MAX_ATTACHMENT_BYTES:
+        raise ValueError(f"附件超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB 下载上限")
+    return raw.decode("utf-8", "replace")
+
+
 def local_time(epoch) -> str:
     try:
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(epoch)))
@@ -185,11 +225,22 @@ def main(argv) -> int:
                 when = local_time(epoch_int)
                 name = f"{stamp(epoch_int) or f'alert_{epoch_int}'}.txt"
                 path = os.path.join(out_dir, name)
+                attachment = item.get("attachment") or {}
+                attachment_url = (attachment.get("url")
+                                  if isinstance(attachment, dict) else None)
+                attachment_text = None
+                if attachment_url:
+                    try:
+                        attachment_text = download_attachment(attachment_url, ntfy_url)
+                    except (urllib.error.URLError, OSError, ValueError) as exc:
+                        print(f"[wake] 无法下载附件 ({exc})，保留 URL", file=sys.stderr)
+
                 lines = [f"time:   {when}", f"title:  {title}",
                          f"prio:   {priority}", "---", str(message)]
-                attachment = item.get("attachment") or {}
-                if isinstance(attachment, dict) and attachment.get("url"):
-                    lines.append(f"attach: {attachment['url']}")
+                if attachment_url:
+                    lines.append(f"attach: {attachment_url}")
+                if attachment_text is not None:
+                    lines.extend(["------ attachment contents ------", attachment_text])
                 with open(path, "w", encoding="utf-8") as handle:
                     handle.write("\n".join(lines) + "\n")
 
@@ -201,8 +252,11 @@ def main(argv) -> int:
                 print(f"saved: {path}")
                 print("---------------------------")
                 print(message)
-                if isinstance(attachment, dict) and attachment.get("url"):
-                    print(f"attach: {attachment['url']}")
+                if attachment_text is not None:
+                    print("------ attachment contents ------")
+                    print(attachment_text)
+                elif attachment_url:
+                    print(f"attach: {attachment_url}")
                 print("########## /ALERT ########")
                 print("[wake] 收到故障，退出 -> 作业结束 -> 唤醒 agent", flush=True)
                 return EXIT_FAULT

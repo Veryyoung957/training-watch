@@ -33,7 +33,7 @@ description: "Supervise any model's remote SSH training with a config-driven wat
 三个入口都是纯 Python、只用标准库（≥3.8），远端只要有 `python3` 即可，不需要 `jq` / `curl` / GNU coreutils。
 用 `ssh_upload` 传远端，`chmod +x`。**不要用 heredoc 拼长脚本**，引号会坏。
 
-改动脚本后本地验：`python3 -m unittest discover -s tests -v`（离线，61 例）。
+改动脚本后本地验：`python3 -m unittest discover -s tests -v`（离线，63 例）。
 
 ### 换一个宿主时（Claude Code / Cursor / 其它）
 

@@ -278,12 +278,24 @@ class Notifier:
         if status is None or status >= 400:
             print(f"[watch] 文本推送失败 status={status} {detail}", file=sys.stderr)
 
-    def publish_file(self, name: str, body: str, priority: int = 3) -> None:
+    def publish_file(self, name: str, body: str, priority: int = 3,
+                     title: str = "log tail", tags: str = "") -> None:
+        """发布附件本身作为 ntfy 消息；故障附件可用 priority/title 触发叫醒器。"""
         if not self.enabled:
+            print(f"[push:dry] prio={priority} title={title}", flush=True)
+            for line in body.rstrip("\n").splitlines():
+                print(f"    {line}", flush=True)
             return
+        headers = {
+            "Filename": name,
+            "Title": title,
+            "Priority": str(priority),
+        }
+        if tags:
+            headers["Tags"] = tags
         status, detail = self._request(
             "PUT", f"{self.base_url}/{self.topic}", body.encode("utf-8"),
-            {"Filename": name, "Title": "log tail", "Priority": str(priority)}, 30)
+            headers, 30)
         if status is None or status >= 400:
             print(f"[watch] 附件上传失败 status={status} {detail}", file=sys.stderr)
 
@@ -515,11 +527,14 @@ class Watchdog:
             *self.tail(40),
         ]) + "\n"
 
-        self.notifier.publish_text(
-            f"[FAULT] {self.cfg.name}: {code} @ {self.node}",
-            body, 5, "rotating_light,warning")
+        # 把故障内容作为同一条高优先级附件消息发布：叫醒器可从这个事件下载完整正文。
+        fault_title = f"[FAULT] {self.cfg.name}: {code} @ {self.node}"
+        # HTTP headers cannot carry arbitrary Unicode through urllib; keep the event title ASCII.
+        fault_title = fault_title.encode("ascii", "replace").decode("ascii")
+        filename = f"fault_{time.strftime('%Y%m%d_%H%M%S')}.txt"
         self.notifier.publish_file(
-            f"fault_{time.strftime('%Y%m%d_%H%M%S')}.txt", body)
+            filename, body, priority=5, title=fault_title,
+            tags="rotating_light,warning")
 
         alert = {
             "run": self.cfg.name,

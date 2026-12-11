@@ -86,6 +86,16 @@ def main(argv) -> int:
     for path in (pidfile, log, exit_code_file):
         ensure_parent(path)
 
+    # 同一路径重跑时，旧 child pid / 退出码不能冒充本次运行的状态。
+    for stale_path in (f"{pidfile}.child", exit_code_file):
+        try:
+            os.unlink(stale_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[run] 无法清除旧状态文件 {stale_path}: {exc}", file=sys.stderr)
+            return USAGE_EXIT
+
     # 1) wrapper 自己的 pid
     write_text(pidfile, f"{os.getpid()}\n")
     # 记录命令行，便于事后核对这次跑的到底是什么（run/train.cmd）

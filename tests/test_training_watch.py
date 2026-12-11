@@ -339,8 +339,10 @@ class TestParseArgs(unittest.TestCase):
 class FakeNtfy:
     """极简 ntfy 替身：记录 PUT，GET 返回预置的 NDJSON。"""
 
-    def __init__(self, get_payload: bytes = b""):
+    def __init__(self, get_payload: bytes = b"", file_payload: bytes = b"attached tail\n"):
         records = []
+        payloads = {"events": get_payload, "file": file_payload}
+        get_paths = []
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -360,16 +362,32 @@ class FakeNtfy:
                 self.wfile.write(b'{"ok":true}')
 
             def do_GET(self):
+                get_paths.append(self.path)
+                if self.path == "/file/redirect":
+                    self.send_response(302)
+                    self.send_header(
+                        "Location",
+                        f"http://localhost:{self.server.server_address[1]}/file/abc.txt")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/file/"):
+                    payload = payloads["file"]
+                    content_type = "text/plain; charset=utf-8"
+                else:
+                    payload = payloads["events"]
+                    content_type = "application/x-ndjson"
                 self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson")
-                self.send_header("Content-Length", str(len(get_payload)))
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(get_payload)
+                self.wfile.write(payload)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.records = records
+        self.payloads = payloads
+        self.get_paths = get_paths
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def close(self):
@@ -398,11 +416,16 @@ class TestNotifierOverHttp(TempDirCase):
         ntfy = FakeNtfy()
         self.addCleanup(ntfy.close)
         notifier = train_watch.Notifier(ntfy.url, "topic2", False)
-        notifier.publish_file("fault_20260101_000000.txt", "tail\n")
+        notifier.publish_file(
+            "fault_20260101_000000.txt", "tail\n", priority=5,
+            title="[FAULT] run: OOM", tags="rotating_light,warning")
 
         record = ntfy.records[0]
         self.assertEqual(record["path"], "/topic2")
         self.assertEqual(record["headers"]["filename"], "fault_20260101_000000.txt")
+        self.assertEqual(record["headers"]["title"], "[FAULT] run: OOM")
+        self.assertEqual(record["headers"]["priority"], "5")
+        self.assertEqual(record["headers"]["tags"], "rotating_light,warning")
         self.assertEqual(record["body"], b"tail\n")
 
     def test_dry_run_sends_nothing(self):
@@ -453,12 +476,19 @@ class TestRunTrain(TempDirCase):
         self.assertEqual(proc.wait(timeout=30), 137)
         self.assertEqual((self.dir / "k/train.exit").read_text().strip(), "137")
 
-    def test_missing_command_records_127(self):
+    def test_missing_command_clears_stale_child_and_records_127(self):
+        stale_child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (stale_child.kill(), stale_child.wait()))
+        child_file = self.dir / "m/train.pid.child"
+        write(child_file, f"{stale_child.pid}\n")
+        write(self.dir / "m/train.exit", "0\n")
+
         done = self.run_wrapper(
             "--pidfile", "m/train.pid", "--log", "m/train.log",
             "--exit-code-file", "m/train.exit", "--", "definitely-not-a-command-xyz")
         self.assertEqual(done.returncode, 127)
         self.assertEqual((self.dir / "m/train.exit").read_text().strip(), "127")
+        self.assertFalse(child_file.exists())
 
     def test_usage_errors_exit_3(self):
         self.assertEqual(self.run_wrapper("--pidfile", "x").returncode, 3)
@@ -534,12 +564,16 @@ class TestTrainWatchCli(TempDirCase):
         self.addCleanup(ntfy.close)
         write(self.dir / "watch.conf",
               (self.dir / "watch.conf").read_text().replace(
+                  "name=clitest", "name=训练实验").replace(
                   "topic=\n", f"topic=from-config\nntfy_url={ntfy.url}\n", 1))
         done = self.run_watch("--topic", "from-cli", dry=False)
         self.assertEqual(done.returncode, 0)
-        published = [json.loads(r["body"]) for r in ntfy.records
-                     if r["headers"].get("content-type", "").startswith("application/json")]
-        self.assertEqual([p["topic"] for p in published], ["from-cli"])
+        self.assertEqual(len(ntfy.records), 1)
+        record = ntfy.records[0]
+        self.assertEqual(record["path"], "/from-cli")
+        self.assertIn("[FAULT]", record["headers"]["title"])
+        self.assertIn("PROCESS_GONE", record["headers"]["title"])
+        self.assertEqual(record["headers"]["priority"], "5")
 
 
 class TestWatchWakeCli(TempDirCase):
@@ -580,16 +614,47 @@ class TestWatchWakeCli(TempDirCase):
         self.assertEqual(done.returncode, 2)
         self.assertEqual(list((self.dir / "alerts").glob("*.txt")), [])
 
-    def test_records_attachment_url(self):
-        ntfy = FakeNtfy(self.fault_payload(
+    def test_records_and_downloads_attachment(self):
+        ntfy = FakeNtfy(file_payload=b"attached tail\n")
+        self.addCleanup(ntfy.close)
+        ntfy.payloads["events"] = self.fault_payload(
             message="You received a file: fault.txt",
             extra={"attachment": {"name": "fault.txt",
-                                  "url": "https://ntfy.sh/file/abc.txt"}}))
-        self.addCleanup(ntfy.close)
+                                  "url": f"{ntfy.url}/file/abc.txt"}})
         done = self.run_wake(ntfy.url)
         self.assertEqual(done.returncode, 0)
         saved = list((self.dir / "alerts").glob("*.txt"))[0]
-        self.assertIn("https://ntfy.sh/file/abc.txt", saved.read_text())
+        self.assertIn("/file/abc.txt", saved.read_text())
+        self.assertIn("attached tail", saved.read_text())
+        self.assertIn("attached tail", done.stdout)
+
+    def test_rejects_cross_origin_attachment(self):
+        ntfy = FakeNtfy(self.fault_payload(
+            message="You received a file: fault.txt",
+            extra={"attachment": {"name": "fault.txt",
+                                  "url": "http://example.invalid/secret"}}))
+        self.addCleanup(ntfy.close)
+        done = self.run_wake(ntfy.url)
+        saved = list((self.dir / "alerts").glob("*.txt"))[0]
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("不同源", done.stderr)
+        self.assertIn("http://example.invalid/secret", saved.read_text())
+        self.assertNotIn("attached tail", saved.read_text())
+
+    def test_rejects_cross_origin_redirect(self):
+        ntfy = FakeNtfy()
+        self.addCleanup(ntfy.close)
+        ntfy.payloads["events"] = self.fault_payload(
+            message="You received a file: fault.txt",
+            extra={"attachment": {"name": "fault.txt",
+                                  "url": f"{ntfy.url}/file/redirect"}})
+        done = self.run_wake(ntfy.url)
+        saved = list((self.dir / "alerts").glob("*.txt"))[0]
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("cross-origin", done.stderr)
+        self.assertIn("/file/redirect", saved.read_text())
+        self.assertNotIn("attached tail", saved.read_text())
+        self.assertNotIn("/file/abc.txt", ntfy.get_paths)
 
     def test_usage_errors(self):
         done = subprocess.run([sys.executable, str(WATCH_WAKE), "--once"],
