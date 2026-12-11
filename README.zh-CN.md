@@ -1,58 +1,60 @@
-English | [中文](README.zh-CN.md)
-
 # training-watch
 
-一个与模型、框架无关的**远程训练看门狗**：远端跑脚本盯训练，出事就推送告警（带日志尾部），并把你正在用的 AI agent 从会话里叫醒去处理。
+[![License: MIT](https://img.shields.io/github/license/Veryyoung957/training-watch)](LICENSE)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Framework agnostic](https://img.shields.io/badge/framework-agnostic-5B8C5A)](#适配的训练场景)
 
+**用于远程训练任务的轻量看门狗。** 监测进程退出、日志停滞、OOM、NaN 和 traceback；通过 [ntfy](https://ntfy.sh) 发送告警与日志，并唤醒 AI agent 继续处理。
+
+[English](README.md) · [快速开始](#快速开始) · [配置](#配置) · [故障排查](skills/training-watch/references/troubleshooting.md)
+
+```text
+远端 watchdog ── 故障 + 日志尾部 ──▶ ntfy ──▶ 本机叫醒器 ──▶ agent 被唤醒
 ```
-远端 watchdog ──[FAULT + 日志尾部]──▶ ntfy ──▶ 本机叫醒器 ──▶ 作业退出 ──▶ agent 被唤醒
-```
 
-脚本是纯 Python（只用标准库），远端只要有一个 `python3` 就能跑；不再需要 `jq` / `curl`，也不再依赖 GNU coreutils。
+## 为什么使用 training-watch？
 
-## 它解决什么问题
+远程训练常在无人值守时失败。单纯的通知可能被错过，AI agent 的回合结束后也不会自行恢复工作。training-watch 在远端独立运行，通过 ntfy 发送故障证据；本机叫醒器以退出码触发 agent 新一轮处理。
 
-长训练跑在远端，人不可能一直守着。普通监控脚本只能"发现异常"，做不到"让人或 agent 接手"；而 agent 的回合结束后不会自己醒过来。
-
-本项目的两个关键点：
-
-1. **远端自治**：watchdog 独立于训练运行，不依赖你的电脑在线。
-2. **退出码即信号**：本机叫醒器读到故障就 `exit 0`，后台作业结束触发运行时通知，agent 因此被真正唤醒 —— 不是发一条没人看的消息。
-
-## 三个探针
-
-与训练代码只有三个约定，任何框架把这三样落到文件就能被监督：
-
-| 探针 | 回答的问题 | 谁写 |
-|---|---|---|
-| `pidfile` + `<pidfile>.child` | 还活着吗 | `run_train.py` |
-| `exit_code_file` | 怎么死的（137=OOM killer、139=段错误、1=异常） | `run_train.py` |
-| `log` / `log_glob` | 在动吗、报了什么错 | 你的训练脚本 |
-
-为什么必须记录退出码：**被内核 OOM killer 杀掉的进程，日志里可能一个字都没有**。只有 137 能区分"被系统杀"和"自己崩了"。
+- **与框架无关：** 训练程序只需提供 PID、退出码和日志文件。
+- **保留故障证据：** 区分 `137`（SIGKILL/OOM）、`139`（段错误）等退出码，并附带近期日志。
+- **仅依赖 Python 标准库：** 两端需要 Python 3.8+，不依赖 `jq`、`curl` 或 GNU coreutils。
+- **不自动重启：** 脚本提供证据，由人或 agent 决定是否以及如何恢复。
 
 ## 快速开始
 
+### 1. 获取脚本并生成 ntfy topic
+
 ```bash
-# 0. 取脚本
 git clone https://github.com/Veryyoung957/training-watch.git
 cd training-watch
 
-# 1. 生成 topic（topic 即密码）
+# topic 相当于密码，请妥善保管
 TOPIC="train-$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+```
 
-# 2. 传到远端
+### 2. 将脚本复制到远端
+
+```bash
 scp -r skills/training-watch user@host:~/
+```
 
-# 3. 远端：用 run_train.py 启动训练（它会写 pid / child pid / 退出码）
+### 3. 通过 wrapper 启动训练
+
+在远端执行。wrapper 会记录自身 PID、训练子进程 PID 和训练退出码。
+
+```bash
 cd ~/training-watch
 nohup python3 scripts/run_train.py \
   --pidfile ~/run/train.pid \
-  --log     ~/run/train.log \
+  --log ~/run/train.log \
   --exit-code-file ~/run/train.exit \
   -- .venv/bin/python -u train.py > /dev/null 2>&1 &
+```
 
-# 4. 远端：起看门狗
+### 4. 配置并启动远端 watchdog
+
+```bash
 cat > ~/run/watch.conf <<EOF
 name=my-exp
 pidfile=~/run/train.pid
@@ -64,140 +66,131 @@ stall_sec=900
 gpu=auto
 topic=$TOPIC
 EOF
-nohup python3 scripts/train_watch.py --config ~/run/watch.conf > ~/run/watch.log 2>&1 &
 
-# 5. 本机：起叫醒器（必须后台运行，退出码才有接收方）
+nohup python3 scripts/train_watch.py \
+  --config ~/run/watch.conf > ~/run/watch.log 2>&1 &
+```
+
+### 5. 启动本机叫醒器
+
+在 agent runtime 中将它作为后台任务启动，以便任务结束时唤醒会话。手机安装 [ntfy](https://ntfy.sh) 并订阅同一个 topic，也能收到告警。
+
+```bash
 python3 scripts/watch_wake.py --topic "$TOPIC" --interval 10 --timeout 86400
 ```
 
-手机装 [ntfy](https://ntfy.sh) 订阅同一个 topic，告警会同时到你手机。
+> [!IMPORTANT]
+> 请保护好 topic：知道 topic 的人可以读取对应消息。`ntfy.sh` 是公共中继，敏感日志请使用私有 topic 或自托管 ntfy。叫醒器依赖本机 agent runtime 持续运行。
 
-## 验收（务必先演练）
+## 先做一次冒烟测试
 
-不要拿真训练当第一个测试。跑一个 6 秒就崩的假训练：
+不要第一次就监控真实训练。先运行一个 6 秒后以退出码 `3` 结束的模拟任务：
 
 ```bash
-python3 scripts/run_train.py --pidfile /tmp/t/run/train.pid --log /tmp/t/run/train.log \
-  --exit-code-file /tmp/t/run/train.exit -- \
-  python3 -c 'import sys,time
+python3 scripts/run_train.py \
+  --pidfile /tmp/t/run/train.pid \
+  --log /tmp/t/run/train.log \
+  --exit-code-file /tmp/t/run/train.exit \
+  -- python3 -c 'import sys,time
 for i in range(3):
     print(f"ep {i} loss=0.5"); time.sleep(2)
 sys.exit(3)' &
-
-# 用 interval=2 的临时配置跑一遍，期望看到：
-#   [watch] FAULT PROCESS_GONE — pid=6 exit=3 -> EXIT_3
 ```
 
-成功标志：agent 会话**在没有任何用户输入的情况下**自行开了一轮。
+使用 `interval=2` 的临时配置运行 watchdog，应看到 `PROCESS_GONE` 和 `exit=3 -> EXIT_3`。端到端成功的标志是：无需再输入消息，agent 会话自行唤醒。
+
+## 工作原理
+
+training-watch 通过三个文件探针与训练任务协作：
+
+| 探针 | 用途 | 写入方 |
+|---|---|---|
+| `pidfile` 和 `<pidfile>.child` | 判断 wrapper 或训练进程是否存活 | `run_train.py` |
+| `exit_code_file` | 判断进程退出原因（`137` = SIGKILL/OOM，`139` = 段错误，`1` = 错误） | `run_train.py` |
+| `log` 或 `log_glob` | 判断日志是否更新并匹配故障模式 | 训练程序 |
+
+退出码很重要：内核因 OOM 杀进程时，日志里可能没有任何提示。
 
 ## 配置
 
-| key | 默认 | 说明 |
+配置模板见 [`watch.conf.example`](skills/training-watch/scripts/watch.conf.example)。路径可以是绝对路径或相对配置文件的路径，也支持 `~`。
+
+| 键 | 默认值 | 说明 |
 |---|---|---|
-| `name` | `train` | 告警标题里的运行名 |
-| `pidfile` | 必填 | wrapper 的 pid |
-| `child_pidfile` | — | 真实训练进程 pid（防"wrapper 活着训练已死"） |
-| `exit_code_file` | — | 退出码文件，没有就只能报 `PROCESS_GONE`，无法归因 |
-| `log` / `log_glob` | 二选一必填 | 单文件 / 多 rank 通配；相对路径按配置所在目录解析，支持 `~` |
-| `interval` | 30 | 采样间隔，决定发现延迟 |
-| `stall_sec` | 900 | 日志停更多久判 `LOG_STALL`，**必须大于刷盘间隔** |
-| `heartbeat_sec` | 300 | 心跳间隔，`0` 关闭 |
-| `gpu` | `auto` | `auto`/`on`/`off`；CPU、MPS、TPU 设 `off` |
-| `pgid_check` | `auto` | 进程组兜底判活 |
-| `no_progress` | 0 | >0：连续 N 次 GPU 0% 且日志不动即告警 |
-| `no_progress_sec` | 0 | >0：无进展持续 N 秒即告警，优先于 `no_progress` |
-| `fault_cooldown` | 1800 | `--keep-running` 时同一故障去重窗口 |
-| `state_dir` | `~/.train-watch` | 告警与状态落盘目录（`TRAIN_WATCH_STATE` 可覆盖） |
-| `topic` | 空 | 留空 = 只打印不推送（本地调试） |
-| `ntfy_url` | `https://ntfy.sh` | 可指向自托管实例（填实例根地址） |
-| `pattern_oom` / `pattern_nan` / `pattern_traceback` / `extra_pattern` | 见模板 | 判据正则，**按项目实际日志改**；留空 = 关闭该判据 |
+| `name` | `train` | 告警标题中的运行名称 |
+| `pidfile` | 必填 | wrapper 进程的 PID 文件 |
+| `child_pidfile` | 空 | 实际训练进程的 PID 文件 |
+| `exit_code_file` | 空 | 用于归类进程退出原因的退出码文件 |
+| `log` / `log_glob` | 必填其一 | 单个日志文件或多 rank 日志通配符 |
+| `interval` | `30` | 采样间隔（秒） |
+| `stall_sec` | `900` | 日志静默多久后判为 `LOG_STALL`；需大于日志刷盘间隔 |
+| `heartbeat_sec` | `300` | 心跳间隔；`0` 关闭心跳 |
+| `gpu` | `auto` | `auto`、`on` 或 `off`；没有 NVIDIA GPU 时设为 `off` |
+| `pgid_check` | `auto` | 是否通过进程组存活状态兜底判断 |
+| `no_progress` | `0` | GPU 为 0% 且日志不变，连续 N 次采样后告警 |
+| `no_progress_sec` | `0` | 无进展持续 N 秒后告警；优先于 `no_progress` |
+| `fault_cooldown` | `1800` | `--keep-running` 模式下相同故障的去重时间 |
+| `state_dir` | `~/.train-watch` | 告警与状态文件目录；可由 `TRAIN_WATCH_STATE` 覆盖 |
+| `topic` | 空 | 留空时只在本地输出，不推送 |
+| `ntfy_url` | `https://ntfy.sh` | ntfy 服务根地址，自托管时填写自己的地址 |
+| `pattern_oom`、`pattern_nan`、`pattern_traceback`、`extra_pattern` | 见模板 | Python `re` 正则；留空可关闭对应判据 |
 
-## 判据
+## 故障代码
 
-| code | 含义 | 处置 |
+| 代码 | 含义 | 建议处理 |
 |---|---|---|
-| `PROCESS_GONE` + `OOMKILLED` | 被内核 OOM killer 杀，日志里可能没有痕迹 | 降 batch/长度，别盲目重试 |
-| `PROCESS_GONE` + `EXIT_1` | Python 异常退出 | 看 traceback |
-| `PROCESS_GONE` + `SEGFAULT` | 段错误 | 查驱动 / so 版本 |
-| `LOG_STALL` | 进程在但日志不动 | 多半 dataloader 卡死，`py-spy dump` |
-| `OOM` / `NAN` / `TRACEBACK` | 日志命中关键字 | 按关键字处置 |
-| `NO_PROGRESS` | GPU 一直 0% 且日志不动 | 死锁 / 数据管道空转 |
+| `PROCESS_GONE` + `OOMKILLED` | 内核杀掉进程，日志里可能没有提示 | 降低 batch size 或序列长度，不要盲目重试 |
+| `PROCESS_GONE` + `EXIT_1` | 训练命令以错误退出 | 检查 traceback |
+| `PROCESS_GONE` + `SEGFAULT` | 段错误 | 检查驱动和共享库版本 |
+| `LOG_STALL` | 进程仍存活，但日志没有更新 | 检查 dataloader 是否死锁；可尝试 `py-spy dump` |
+| `OOM`、`NAN`、`TRACEBACK` | 日志命中配置的正则 | 查看告警附带的日志 |
+| `NO_PROGRESS` | GPU 持续为 0%，同时日志静止 | 检查死锁或空数据管道 |
 
-## 适配其他框架
+## 适配的训练场景
 
-| 场景 | 配置改动 |
+| 场景 | 配置建议 |
 |---|---|
-| PyTorch 单卡 | 默认 |
-| torchrun / accelerate / deepspeed | `log_glob=run/rank*.log`、`pgid_check=on`、`interval=60`、`stall_sec=1800` |
-| TensorFlow / Keras | `pattern_oom=OOM when allocating\|Resource exhausted` |
-| JAX / Flax | `pattern_oom=RESOURCE_EXHAUSTED` |
-| CPU / MPS / TPU | `gpu=off`；`NO_PROGRESS` 不可用 |
-| 指标只写 tensorboard / wandb | `NAN` 判据失效 → 让训练每 N step 打印一行 |
+| PyTorch 单卡 | 使用默认配置 |
+| `torchrun`、Accelerate、DeepSpeed | 使用 `log_glob=run/rank*.log`、`pgid_check=on`、`interval=60`、`stall_sec=1800` |
+| TensorFlow / Keras | 根据框架实际日志调整 `pattern_oom` |
+| JAX / Flax | 设置 `pattern_oom=RESOURCE_EXHAUSTED` |
+| CPU / MPS / TPU | 设置 `gpu=off`；`NO_PROGRESS` 需要 GPU 采样，因此不可用 |
+| 指标只写入 TensorBoard / W&B | 定期向日志打印进度；watchdog 不读取这些仪表盘 |
 
-正则直接写 Python `re` 语法，多个候选之间用单个 `|`。上表里写成 `\|` 只是 Markdown 表格的转义
-（避免竖线把单元格切开），**配置文件里要写 `|` 而不是 `\|`**：在 `re` 里 `\|` 匹配的是一个真正的竖线字符。
+正则使用 Python `re` 语法，并忽略大小写。配置文件中多个候选项之间用普通竖线 `|`；Markdown 表格中为了保留竖线会显示为 `\|`。
 
-## 装成 AI 技能（DeepSeek Harness）
+## 安装为 DeepSeek Harness skill
 
-这个仓库本身就是一个技能：`SKILL.md` 是入口，`references/` 按需加载，`scripts/` 是可直接部署的代码。
-
-```text
-skills/training-watch/      <- 技能本体
-├── SKILL.md
-├── references/
-└── scripts/                <- 三个 .py，只用标准库
-```
+本仓库也提供 `training-watch` skill。说明文档和可部署脚本都位于 `skills/training-watch/`。
 
 ```bash
-# 推荐：用 gh 直接安装
+# 使用 gh 安装
 gh skill install Veryyoung957/training-watch training-watch
 
-# 或者手动：克隆后把技能目录拷进去
+# 或手动复制 skill 目录
 git clone --depth 1 https://github.com/Veryyoung957/training-watch.git /tmp/tw
 cp -r /tmp/tw/skills/training-watch ~/.dsh/skills/
 ```
 
-之后在会话里说「帮我把这个训练盯起来 / 训练挂了叫我」即可触发。
+安装后，可以让 agent 监控远程训练任务或在训练失败时通知你。
 
-## 开发与测试
+## 开发
+
+使用 Python 自带的 `unittest` 运行 63 个离线用例；无需 GPU 或网络：
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-63 个用例，纯离线：配置解析、判据优先级、`run_train.py` 的退出码归因（含 `SIGKILL -> 137`）、
-一次性采样、以及用本地假 ntfy 服务验证推送/轮询协议。不需要 GPU，不联网。
-
-## 为什么是 Python
-
-脚本原先是一套 bash。改写的实际收益：
-
-- **依赖更少**：原来远端要 `bash` + `curl` + GNU coreutils（`date -d`、`stat -c`），本机还要 `jq`
-  和 `curl`。现在两端都只要 `python3`（≥3.8），macOS 也不用装 gdate/gstat。
-- **日志尾部读得更省**：按块从文件尾反向读，不把几十 MB 的日志整个读进内存，也不再每个采样点起 4 次
-  `grep` 子进程。
-- **长日志告警完整到达**：ntfy 可能把大正文转成另一条附件消息，而叫醒器收到故障就退出，两条消息会竞争。现在故障本身就是一条高优先级附件消息；叫醒器下载同源附件并把内容写入告警证据。下载上限 16 MiB，下载失败时仍保留附件 URL。
-- **不再有 shell 的隐式坑**：`alert.json` 由 `json.dumps` 生成，再也不会因为日志里带引号/反斜杠而写出坏 JSON。
-
-## 设计取舍
-
-- **为什么远端推、本机收**：很多机器上本机 `ssh` 不可用（系统配置损坏 / 无密钥 / 防火墙），而 `/api` 有鉴权。详见 [`references/design.md`](skills/training-watch/references/design.md)。
-- **为什么不做自动 resume**：「自动重拉」和「静默烧卡」只差一个 bug。watchdog 只上报，恢复留给确认后的人或 agent。
-- **为什么叫醒器收到一条就退出**：退出码才是唤醒信号；常驻会刷屏，也会让故障被自动吞掉。
-
-## 排查
-
-告警没来、误报、多 rank、换机器后不工作 —— 见 [`references/troubleshooting.md`](skills/training-watch/references/troubleshooting.md)。
+设计说明和排查步骤见 [`design.md`](skills/training-watch/references/design.md) 与 [`troubleshooting.md`](skills/training-watch/references/troubleshooting.md)。与原 Bash 版本的行为差异见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 依赖与限制
 
-- 远端：`python3 >= 3.8`（无第三方包）
-- 本机：`python3 >= 3.8`（无第三方包）
-- 两端需要能访问 `ntfy.sh`（或自托管实例；此时 `ntfy_url` 填实例根地址）
-- **harness 进程挂了就没人醒**：轮询脚本也随之消失，兜底只有手机通知
-- ntfy.sh 是公网明文服务，topic 名即密码；敏感日志请换自托管
-
-旧版 bash 脚本与本版的行为差异见 [CHANGELOG.md](CHANGELOG.md)。
+- 远端和本机都需要 Python 3.8+，不需要第三方 Python 包。
+- 两端都需要能访问配置中的 ntfy 服务。
+- agent runtime 停止后，本机叫醒器也会停止；手机仍可通过 ntfy 收到告警。
+- 公共 ntfy 服务不适合传送敏感日志；请使用私有 topic 或自托管服务。
+- watchdog 负责报告故障，不会自动重启训练。
 
 ## License
 
